@@ -8,10 +8,15 @@ A fast Python 3.13 exact shortest-path solver for make.fun's "64-Maze Blitz: Fas
 
 ## How it works
 
-Two solvers, picked per maze:
+Solvers, picked per maze:
 
-- **Bitboard BFS (main path):** the whole maze is one Python int, one bit per cell. Each BFS level expands the frontier in all four directions with a few big-int shifts and ANDs — one operation per level covers the entire grid at C speed, instead of one Python step per cell. Masks stop left/right shifts wrapping across row edges.
-- **Plain padded-grid BFS (fallback):** BFS on a flat grid with a one-cell wall border, so the hot loop needs no bounds checks. Bitboard BFS costs one level per step of distance, so on very long winding paths it loses to plain BFS. When the bitboard level count passes cells/16, the search restarts with plain BFS. v2 also parses each row into bits in C (`int(row[::-1].translate(...), 2)`) instead of a Python loop per character — parsing fell from 23.2 ms to 2.3 ms on the practice pack.
+- **Bipartite bitboard BFS (large mazes, n >= 4000):** black/white cells in two half-width ints (packed k = c//2, guard slot per row); ~12 half-width big-int ops per level instead of ~13 full-width. The horizontal masks swap with the expansion direction, and the goal bit is only tested on the goal's own board.
+- **Plain bitboard BFS (small mazes, n < 4000):** the v2 one-int solver — one Python int, one bit per cell; each level expands the frontier in all four directions with a few big-int shifts and ANDs.
+- **Plain padded-grid BFS:** directly for skinny mazes (min(R, C) <= 2), and as the fallback when a bitboard search aborts on a corridor signature.
+- **Compressed run-graph solver ("corridor jump"):** only for pure corridor mazes (sampled runs/cells < 0.018, e.g. serpentine) — horizontal open runs become graph nodes, Dijkstra over them. On dense mazes its node count explodes, so it is gated hard.
+- **Greedy fast path:** if the S–E bounding box holds no wall, the answer is the Manhattan distance with no search at all.
+
+No level budget: dense long-path mazes solve in-bitboard (the v3 fixed n//16 budget wasted levels on them). Corridor detection is a sampled thin-frontier rule — a frontier of <= 3 cells for 400 straight levels (checked every 8th level) aborts the bitboard search, which then dispatches to the corridor solver or plain BFS. The visited set is folded into the walk mask itself (`walk ^= nf` replaces `& ~visited` + `visited |= nf`), and parsing is join-based (one `int()` per board per maze).
 
 Also: adjacent `S`/`E` short-circuits to `1` with no search at all.
 
@@ -33,9 +38,9 @@ Input format: line 1 is `T` (1..64); each maze starts with `R C`, then `R` lines
 
 ## Measured speed (local, Python 3.12)
 
-All 3 kit examples pass, plus random stress batches and serpentine/spiral corridor mazes verified against an independent reference BFS. v2 (median, actual committed file): dev practice pack (40 mazes, ~212k cells) 16 ms (v1: 33 ms); 64× 120×120 open ~92–102 ms (v1: ~185 ms); 64× 120×120 30% walls ~90 ms (v1: ~190 ms); mixed 245k-cell batch ~30 ms (v1: ~63 ms); serpentine 120×120 ~5 ms (v1: ~13 ms) — all far inside the 0.75 s per-case cap. Dev board: v1 scored 59.3 ms cpu_us at rank ~638; v2 projects to ~28–30 ms (rank ~130).
+All 3 kit examples pass, plus 354 bench mazes, 600 random small mazes, 60 large mazes (incl. braided), and 25 adversarial extras — all distances identical to an independent reference BFS. v4 (median 5x3, actual committed file): dev practice pack (40 mazes, ~212k cells) 10.5–11.1 ms (v3: 13.8–14.0, v2: ~16); 64× 120×120 open 4.4–4.6 ms (v3: ~60, v2: ~92–102); 64× 120×120 30% walls 50.6–58.9 ms (v3: ~58, v2: ~90); mixed 245k-cell batch 13.0–14.5 ms (v3: 22.2–22.7, v2: ~30); serpentine 120×120 2.1–2.3 ms (v3: 4.9–6.7, v2: ~5) — all far inside the 0.75 s per-case cap. Dev board: v1 scored 59.3 ms cpu_us at rank ~638; v2 scored 40.2 ms at rank #319. v4 projects to ~24 ms (rank ~85–95) from the in-process gains, but the board adds ~22 ms of fixed per-invocation overhead, so the real board number will tell.
 
-Rejected by measurement in v2: 2-step/bipartite bitboard BFS (one more big-int op per two levels than 1-step — slower in practice) and bidirectional bitboard BFS (a frontier meeting can return a wrong distance without per-cell distances).
+Rejected by measurement: 2-step full-size bitboard BFS (slower in practice) and bidirectional bitboard BFS (a frontier meeting can return a wrong distance without per-cell distances). A 16-level thin-frontier abort was tried and rejected — it falsely aborted dense long-path mazes (#20/#30/#2), regressing the practice pack 13.9 → 18.4 ms; only a 400-level unbroken thin run separates corridors from dense mazes.
 
 Standard library only, deterministic, no network, no randomness, no clock.
 
