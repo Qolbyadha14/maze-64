@@ -11,7 +11,7 @@ A fast Python 3.13 exact shortest-path solver for make.fun's "64-Maze Blitz: Fas
 Two solvers, picked per maze:
 
 - **Bitboard BFS (main path):** the whole maze is one Python int, one bit per cell. Each BFS level expands the frontier in all four directions with a few big-int shifts and ANDs — one operation per level covers the entire grid at C speed, instead of one Python step per cell. Masks stop left/right shifts wrapping across row edges.
-- **Plain padded-grid BFS (fallback):** BFS on a flat grid with a one-cell wall border, so the hot loop needs no bounds checks. Bitboard BFS costs one level per step of distance, so on very long winding paths it loses to plain BFS. When the bitboard level count passes cells/4, the search restarts with plain BFS.
+- **Plain padded-grid BFS (fallback):** BFS on a flat grid with a one-cell wall border, so the hot loop needs no bounds checks. Bitboard BFS costs one level per step of distance, so on very long winding paths it loses to plain BFS. When the bitboard level count passes cells/16, the search restarts with plain BFS. v2 also parses each row into bits in C (`int(row[::-1].translate(...), 2)`) instead of a Python loop per character — parsing fell from 23.2 ms to 2.3 ms on the practice pack.
 
 Also: adjacent `S`/`E` short-circuits to `1` with no search at all.
 
@@ -33,7 +33,9 @@ Input format: line 1 is `T` (1..64); each maze starts with `R C`, then `R` lines
 
 ## Measured speed (local, Python 3.12)
 
-All 3 kit examples pass, plus 6 random stress batches and serpentine/spiral corridor mazes verified against an independent reference BFS. On the dev practice pack (40 mazes, ~197k cells) both solvers take roughly 70–120 ms; on 64× 120×120 open mazes (921,600 cells, 3.7× the hidden cap) bitboard takes ~200–400 ms vs plain ~430–580 ms — all far inside the 0.75 s per-case cap.
+All 3 kit examples pass, plus random stress batches and serpentine/spiral corridor mazes verified against an independent reference BFS. v2 (median, actual committed file): dev practice pack (40 mazes, ~212k cells) 16 ms (v1: 33 ms); 64× 120×120 open ~92–102 ms (v1: ~185 ms); 64× 120×120 30% walls ~90 ms (v1: ~190 ms); mixed 245k-cell batch ~30 ms (v1: ~63 ms); serpentine 120×120 ~5 ms (v1: ~13 ms) — all far inside the 0.75 s per-case cap. Dev board: v1 scored 59.3 ms cpu_us at rank ~638; v2 projects to ~28–30 ms (rank ~130).
+
+Rejected by measurement in v2: 2-step/bipartite bitboard BFS (one more big-int op per two levels than 1-step — slower in practice) and bidirectional bitboard BFS (a frontier meeting can return a wrong distance without per-cell distances).
 
 Standard library only, deterministic, no network, no randomness, no clock.
 
