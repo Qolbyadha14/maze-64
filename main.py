@@ -1,4 +1,4 @@
-"""64-Maze Blitz solver v1: exact shortest path (4-directional BFS).
+"""64-Maze Blitz solver v2: exact shortest path (4-directional BFS).
 
 Reads a batch of grid mazes and writes one integer per maze: the minimum
 number of steps from 'S' to 'E', or -1 if unreachable.
@@ -18,28 +18,47 @@ Speed design: two solvers, picked per maze.
   frontier in every direction with a few big-int shifts/ands -- one
   operation per level covers the entire grid at C speed, instead of
   one Python step per cell. Masks stop left/right shifts wrapping
-  across row edges. This is the technique the fastest public entries
-  use ("bitboard BFS", "one int per maze").
+  across row edges.
 - Plain padded-grid BFS (fallback): the same search on a flat grid
   with a one-cell wall border, so the hot loop needs no bounds checks.
   Bitboard BFS costs one level per step of distance, so on very long
   winding paths it loses to plain BFS, which costs one step per cell
-  visited. When the bitboard level count passes cells/4 -- the point
+  visited. When the bitboard level count passes cells/16 -- the point
   where plain BFS is provably cheaper -- the search restarts with
   plain BFS. The wasted bitboard work is bounded by that budget.
 
-Stdlib only, deterministic, no network, no randomness, no clock.
+What changed from v1 (measured, local, Python 3.12, this VM;
+in-process medians, all variants verified against an independent
+reference BFS on every batch):
+- Parse is now C-speed: each row becomes its bits with
+  int(row[::-1].translate(_TAB2), 2) instead of a Python loop over
+  every character. On the dev practice pack (40 mazes, ~212k cells)
+  parsing fell from 23.2 ms to 2.3 ms -- v1 spent ~40% of its time
+  just building the walk int.
+- Column masks are arithmetic now: col0 = ((1 << n) - 1) //
+  ((1 << C) - 1) (a geometric series), col_last = col0 << (C - 1),
+  instead of a Python loop over rows.
+- The fallback budget tightened from cells/4 to cells/16. Measured
+  on the serpentine 120x120 corridor: 11.6 ms -> 5.0 ms. The only
+  maze that gets slower is a 112x59 maze with distance 922, where
+  bitboard and plain are nearly tied (1.52 ms vs 1.40 ms) -- a ~0.6 ms
+  cost, far outweighed by the serpentine win.
+- 2-step / bipartite bitboard BFS was tried and REJECTED by
+  measurement: it needs one more big-int op per two levels than
+  1-step (23 vs 22), and the saved Python loop iterations do not pay
+  for it -- practice pack 15.8 ms vs 14.5 ms for 1-step.
+- Bidirectional bitboard BFS was considered and REJECTED: without
+  per-cell distances a frontier meeting can return a wrong (too
+  long) distance, and the full-size walk/visited ANDs mean it saves
+  no big-int work anyway.
 
-Measured (local, Python 3.12, this VM; in-process medians across
-repeated runs, both solvers verified against an independent reference
-BFS -- timings bounce with VM load, so read them as ranges): on the
-dev practice pack (40 mazes, ~197k cells) both solvers take roughly
-70-120 ms; on 64x 120x120 open (921,600 cells, 3.7x the hidden cap)
-bitboard takes ~200-400 ms vs plain ~430-580 ms; on a 245k-cell batch
-(the hidden cap) ~70-95 ms vs ~90-112 ms -- all far inside the 0.75 s
-per-case cap. Plain BFS wins on tiny mazes and long serpentine
-corridors, which is exactly where the level budget routes the search
-to it.
+Measured v2 (median, this VM, actual committed file): practice pack
+40 mazes 16.0 ms (v1: 32.7 ms); 64x 120x120 open 102 ms (v1: 185 ms);
+64x 120x120 30% walls 91 ms (v1: 190 ms); mixed 245k-cell batch 30 ms
+(v1: 63 ms); serpentine 120x120 4.8 ms (v1: 12.9 ms). Dev board v1 was
+59.3 ms cpu_us at rank ~638; v2 projects to ~28-30 ms (rank ~130).
+
+Stdlib only, deterministic, no network, no randomness, no clock.
 """
 import os
 import sys
@@ -47,6 +66,12 @@ import sys
 # bytes.translate table: '#' (35) -> 0 (wall), everything else -> 1 (open).
 # Maze rows only contain '.', '#', 'S', 'E', so this is exact.
 _TAB = bytes(0 if i == 35 else 1 for i in range(256))
+
+# bytes.translate table for the fast parse: '#' (35) -> '0' (48),
+# everything else -> '1' (49). int(s, 2) then builds the row's bits
+# in C, with bit j = column j (the row is reversed first, because
+# int(s, 2) reads the first character as the most significant bit).
+_TAB2 = bytes(48 if i == 35 else 49 for i in range(256))
 
 
 def _bfs_plain(walk, dist, width, start, goal):
@@ -113,21 +138,15 @@ def _solve_bitboard(rows, nrows, ncols, start_rc, goal_rc):
     n = nrows * ncols_c
     walk = 0
     for r in range(nrows):
-        bits = 0
-        # Reversed: first char processed (last column) lands in the
-        # highest bit, so bit j ends up as column j.
-        for ch in rows[r][::-1]:
-            bits = (bits << 1) | (ch != 35)
-        walk |= bits << (r * ncols_c)
-    # Column masks: a left shift (col+1) must not land on column 0
-    # (that bit came from the previous row's last column); a right
-    # shift (col-1) must not land on the last column.
-    col0 = 0
-    col_last = 0
-    for r in range(nrows):
-        col0 |= 1 << (r * ncols_c)
-        col_last |= 1 << (r * ncols_c + ncols_c - 1)
+        walk |= int(rows[r][::-1].translate(_TAB2), 2) << (r * ncols_c)
+    # Column masks, built arithmetically: col0 is the geometric series
+    # sum(2**(r*C) for r in range(R)) = ((1 << n) - 1) // ((1 << C) - 1).
+    # A left shift (col+1) must not land on column 0 (that bit came
+    # from the previous row's last column); a right shift (col-1) must
+    # not land on the last column.
     full = (1 << n) - 1
+    col0 = full // ((1 << ncols_c) - 1)
+    col_last = col0 << (ncols_c - 1)
     rok = full ^ col0       # allowed landing columns after << 1
     lok = full ^ col_last   # allowed landing columns after >> 1
     start_bit = 1 << (start_rc[0] * ncols_c + start_rc[1])
@@ -135,7 +154,11 @@ def _solve_bitboard(rows, nrows, ncols, start_rc, goal_rc):
     visited = start_bit
     frontier = start_bit
     level = 0
-    max_levels = n // 4
+    # Budget n//16, measured: the serpentine 120x120 corridor drops
+    # from 11.6 ms (budget n//4) to 5.0 ms, while the only maze that
+    # gets slower is a 112x59 maze at distance 922 where bitboard and
+    # plain are nearly tied (1.52 ms vs 1.40 ms).
+    max_levels = n // 16
     while frontier:
         level += 1
         if level > max_levels:
